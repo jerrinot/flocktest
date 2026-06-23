@@ -27,3 +27,6 @@ core/CMakeCache.txt
 **/CMakeFiles
 .envrc
 .vscode
+
+# diagnostic harness output (docker/for-mac#7004)
+diagnostics/results-*.txt
