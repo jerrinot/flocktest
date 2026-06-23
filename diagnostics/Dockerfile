@@ -1,6 +1,6 @@
 # Diagnostic image for docker/for-mac#7004.
 # Build from the repo root:  docker build -t flockdiag -f diagnostics/Dockerfile .
-FROM ubuntu:23.04
+FROM ubuntu:24.04
 
 RUN apt-get update \
   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

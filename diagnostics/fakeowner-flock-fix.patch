@@ -1,0 +1,96 @@
+From: flock/fcntl root-cause investigation
+Subject: [PATCH] fakeowner: route advisory file locks to the lower inode
+
+Fix docker/for-mac#7004: two independent openers can each acquire an exclusive
+advisory lock on the same *freshly created* file over a VirtioFS bind mount.
+Affects flock(2), POSIX fcntl(F_SETLK) and OFD (F_OFD_SETLK) locks alike.
+
+Root cause (confirmed by FUSE tracing + /proc/locks on 6.12.76-linuxkit):
+fakeowner implements no ->flock/->lock op, so advisory locks are enforced
+locally in the guest VFS, keyed on the file's inode. But the two open() paths
+bind the file to *different* inodes:
+
+  - fakeowner_open()        : file stays on the UPPER (fakeowner) inode;
+                              the lower file is stashed in ->private_data.
+  - fakeowner_atomic_open() : on the O_CREAT path the file is left bound to the
+                              LOWER (virtiofs) inode (f_path.mnt = info->mnt and
+                              the lower atomic_open opens it directly).
+
+For a freshly-created file one racing opener creates it (lower inode) while the
+other opens the now-existing node (upper inode); the two locks target two
+different inodes and never conflict, so both succeed. Once the file pre-exists,
+both openers take the upper-inode path -> one lock domain -> correct (hence the
+bug is create-this-run only). Apple's virtiofs server is NOT at fault: locking
+the lower inode arbitrates correctly, and no FUSE_SETLK is sent (the lower
+connection is no_flock -> guest-local emulation).
+
+Fix: give fakeowner ->flock and ->lock ops that forward advisory locks to the
+lower (backing) file, so every open shares one lock domain regardless of how
+the upper inode was instantiated. flock and OFD locks are owned by the open
+file description, so the lock is rebound to the lower file (and torn down with
+it on fakeowner_release()'s fput). POSIX record locks are owned by the process
+(flc_owner = files_struct) and keep that owner, so same-process locks still do
+not self-conflict.
+
+Validated on the running 6.12.76-linuxkit kernel over a VirtioFS mark mount:
+the unmodified module reproduces the bug for flock/POSIX/OFD (both lockers
+succeed); the patched module yields exactly one success + one EWOULDBLOCK for
+all three; POSIX same-process locking still does not self-conflict; /proc/locks
+shows no leaked locks after the lockers exit; and gRPC-FUSE (which does not use
+fakeowner) is unaffected.
+---
+ fakeowner.c | 41 +++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+--- a/fakeowner.c
++++ b/fakeowner.c
+@@
+ #include <linux/fs.h>
++#include <linux/filelock.h>
+@@
++static int fakeowner_flock(struct file *file, int cmd, struct file_lock *fl)
++{
++	struct file *realfile = file->private_data;
++
++	if (!realfile)
++		return -EINVAL;
++	/*
++	 * BSD flock() locks are owned by the open file description. Rebind to
++	 * the lower (backing) file and forward, so files opened via the create
++	 * path (atomic_open, bound to the lower inode) and files opened on an
++	 * existing node (bound to the upper fakeowner inode) share one lock
++	 * domain. Without this, two opens of a freshly-created file lock two
++	 * different inodes and both LOCK_EX succeed (docker/for-mac#7004).
++	 */
++	fl->c.flc_file = realfile;
++	if (realfile->f_op->flock)
++		return realfile->f_op->flock(realfile, cmd, fl);
++	return locks_lock_file_wait(realfile, fl);
++}
++
++static int fakeowner_lock(struct file *file, int cmd, struct file_lock *fl)
++{
++	struct file *realfile = file->private_data;
++
++	if (!realfile)
++		return -EINVAL;
++	/*
++	 * Same fix for POSIX record locks and OFD locks. OFD locks are owned by
++	 * the open file description, so rebind the owner to the lower file (so
++	 * it conflicts correctly and is released on fput). POSIX locks are
++	 * process-owned (flc_owner = files_struct) and must keep that owner,
++	 * otherwise two fds of the same process would wrongly self-conflict.
++	 */
++	if (fl->c.flc_flags & FL_OFDLCK)
++		fl->c.flc_owner = realfile;
++	if (realfile->f_op->lock)
++		return realfile->f_op->lock(realfile, cmd, fl);
++	return posix_lock_file(realfile, fl, NULL);
++}
++
+ const struct file_operations fakeowner_file_operations = {
+ 	.open			= fakeowner_open,
++	.flock			= fakeowner_flock,
++	.lock			= fakeowner_lock,
+ 	.release		= fakeowner_release,
+ 	.llseek			= fakeowner_file_llseek,
